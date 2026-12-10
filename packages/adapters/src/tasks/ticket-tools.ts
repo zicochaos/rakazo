@@ -46,12 +46,12 @@ function coerceInputStatus(value: string) {
  * owner, so another member's bot in the same space is not a valid target.
  */
 async function ownBotInSpace(
-  deps: TicketToolDeps,
+  prisma: Pick<TicketToolDeps["prisma"], "bot">,
   input: { spaceId: string; userId: string },
   botId: string,
 ) {
   return Boolean(
-    await deps.prisma.bot.findFirst({
+    await prisma.bot.findFirst({
       where: { id: botId, spaceId: input.spaceId, userId: input.userId, archivedAt: null },
       select: { id: true },
     }),
@@ -230,7 +230,8 @@ export async function createTicket(
   });
   if (!parsed.success) return { error: ticketInputError(parsed.error) };
   const data = parsed.data;
-  if (!(await ownBotInSpace(deps, input, data.assigneeBotId))) return { error: "Unknown bot." };
+  if (!(await ownBotInSpace(deps.prisma, input, data.assigneeBotId)))
+    return { error: "Unknown bot." };
   const board = await ensureBoard(deps.prisma, input.spaceId);
   const row = await deps.prisma.$transaction(async (tx) => {
     const number = await allocateTicketNumber(tx, board.id);
@@ -276,7 +277,7 @@ export async function updateTicket(
   const parsed = UpdateTicketInput.safeParse({ ...input, assigneeBotId: input.ownerBotId });
   if (!parsed.success) return { error: ticketInputError(parsed.error) };
   const data = parsed.data;
-  if (data.assigneeBotId && !(await ownBotInSpace(deps, input, data.assigneeBotId)))
+  if (data.assigneeBotId && !(await ownBotInSpace(deps.prisma, input, data.assigneeBotId)))
     return { error: "Unknown bot." };
   const board = await ensureBoard(deps.prisma, input.spaceId);
   const result = await deps.prisma.$transaction(async (tx) => {
@@ -307,26 +308,24 @@ export async function updateTicket(
     });
     const reassigned = row.assigneeBotId !== current.assigneeBotId;
     const restored = current.archivedAt !== null && row.archivedAt === null;
-    return {
-      row,
-      reassigned,
-      wake: !row.archivedAt && (reassigned || restored) && row.assigneeBotId !== input.botId,
-    };
+    const mayWake =
+      !row.archivedAt && (reassigned || restored) && row.assigneeBotId !== input.botId;
+    // A new assignee was checked above. A restore keeps the assignee, so it wakes
+    // that bot only when it belongs to the acting user. Running this inside the
+    // transaction rolls back the restore if the lookup fails.
+    const wakeAssignee =
+      mayWake &&
+      (reassigned ||
+        (row.assigneeBotId !== null && (await ownBotInSpace(tx, input, row.assigneeBotId))));
+    return { row, wakeAssignee };
   });
   if (!result) return { error: "Ticket not found." };
-  // A new assignee was checked above. A restore keeps the assignee, so it wakes
-  // that bot only when it belongs to the acting user.
-  const wakeAssignee =
-    result.wake &&
-    (result.reassigned ||
-      (result.row.assigneeBotId !== null &&
-        (await ownBotInSpace(deps, input, result.row.assigneeBotId))));
   await deps.onTicketChange?.({
     spaceId: input.spaceId,
     boardId: board.id,
     ticketId: result.row.id,
     assigneeBotId: result.row.assigneeBotId,
-    wakeAssignee,
+    wakeAssignee: result.wakeAssignee,
   });
   return { ticket: toTicketDto(result.row, board.ticketPrefix) };
 }

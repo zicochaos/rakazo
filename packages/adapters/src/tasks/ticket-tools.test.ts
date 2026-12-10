@@ -320,8 +320,10 @@ describe("ticket tools", () => {
 function mutationDeps(initial = ticket()) {
   let current = initial;
   const changes = vi.fn(async (_change: { wakeAssignee: boolean }) => {});
+  const bot = { findFirst: vi.fn(async () => ({ id: "bot-2" })) };
   const tx = {
     board: { update: vi.fn(async () => ({ nextNumber: 2 })) },
+    bot,
     ticket: {
       findFirst: vi.fn(async () => current),
       create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
@@ -347,10 +349,18 @@ function mutationDeps(initial = ticket()) {
   };
   const prisma = {
     ...boardSpace(),
-    bot: { findFirst: vi.fn(async () => ({ id: "bot-2" })) },
+    bot,
     ticket: tx.ticket,
     ticketComment: { findMany: vi.fn(async () => []) },
-    $transaction: vi.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    $transaction: vi.fn(async (fn: (client: typeof tx) => Promise<unknown>) => {
+      const before = current;
+      try {
+        return await fn(tx);
+      } catch (error) {
+        current = before;
+        throw error;
+      }
+    }),
   };
   return {
     deps: { prisma, onTicketChange: changes } as never,
@@ -399,6 +409,22 @@ describe("ticket mutations", () => {
     });
     expect(s.changes).toHaveBeenCalledWith(
       expect.objectContaining({ assigneeBotId: "bot-1", wakeAssignee: false }),
+    );
+  });
+
+  it("checks restore ownership inside the transaction so a failed lookup rolls back and retry wakes", async () => {
+    const s = mutationDeps(ticket({ archivedAt: NOW }));
+    s.tx.bot.findFirst.mockRejectedValueOnce(new Error("transient lookup failure"));
+    const restore = { spaceId: "ws", userId: "user-1", id: "t1", archived: false };
+
+    await expect(updateTicket(s.deps, restore)).rejects.toThrow("transient lookup failure");
+    expect(s.changes).not.toHaveBeenCalled();
+
+    await expect(updateTicket(s.deps, restore)).resolves.toEqual({
+      ticket: expect.objectContaining({ archivedAt: null }),
+    });
+    expect(s.changes).toHaveBeenCalledWith(
+      expect.objectContaining({ assigneeBotId: "bot-1", wakeAssignee: true }),
     );
   });
 
